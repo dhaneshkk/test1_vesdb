@@ -10,8 +10,9 @@
 //! | `receipts.log`    | JSON [`Receipt`] per write batch                                |
 //! | `checkpoints.log` | JSON [`Checkpoint`] (re-appended when cosignatures arrive)      |
 //!
-//! Write order per batch: payloads → events → fsync both → sign receipt → append + fsync receipt
-//! → acknowledge. Leaves never contain payload bytes, so redaction rewrites `payloads.log` in
+//! Write order per batch: idempotency key → payloads → events → receipt, each fsynced before the
+//! next, then acknowledge. If the server dies in between, the next open keeps the whole batch or
+//! none of it (Lean: `VesdbFiles.recover_atomic`). Leaves never contain payload bytes, so redaction rewrites `payloads.log` in
 //! place without touching any leaf, root, receipt or checkpoint.
 //!
 //! The same engine runs on object storage ([`backend::ObjectBackend`]): one batch object per

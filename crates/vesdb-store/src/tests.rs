@@ -153,6 +153,104 @@ fn torn_tail_is_truncated_damage_is_refused() {
 
 /// An attacker with disk access rewrites an event AND its CRC: the store opens, but the signed
 /// receipts and checkpoints no longer match, so verify-store reports it.
+const LOGS: [&str; 4] = [
+    "idempotency.log",
+    "payloads.log",
+    "events.log",
+    "receipts.log",
+];
+
+fn key(k: &str) -> Option<IdemRecord> {
+    Some(IdemRecord {
+        key: k.into(),
+        request: format!("request {k}"),
+    })
+}
+
+/// A server that dies at any byte of a write leaves all of its events or none (Lean:
+/// `VesdbFiles.recover_atomic`), the log stays usable, and the idempotency key of a write that
+/// did not happen is forgotten.
+#[test]
+fn a_crash_at_any_byte_keeps_a_batch_whole_or_not_at_all() {
+    let d = tempfile::tempdir().unwrap();
+    let batch = |n: usize| {
+        (0..n)
+            .map(|i| c("/a", "x", &format!(r#"{{"n":{i}}}"#)))
+            .collect::<Vec<_>>()
+    };
+    let read = || LOGS.map(|f| std::fs::read(d.path().join(f)).unwrap());
+    let mut s = Store::open(cfg(d.path())).unwrap();
+    s.write_ext(10, batch(2), &[], key("first")).unwrap();
+    let before = read();
+    s.write_ext(20, batch(5), &[], key("lost")).unwrap();
+    drop(s);
+    let after = read();
+
+    // The files in the order in which a write makes them durable: each is complete before the
+    // next one grows
+    let (mut whole, mut none) = (0, 0);
+    for growing in 0..LOGS.len() {
+        let (from, to) = (before[growing].len(), after[growing].len());
+        for cut in (from..to).step_by(13).chain([to]) {
+            for (i, f) in LOGS.iter().enumerate() {
+                let data = match i.cmp(&growing) {
+                    std::cmp::Ordering::Less => &after[i][..],
+                    std::cmp::Ordering::Equal => &after[i][..cut],
+                    std::cmp::Ordering::Greater => &before[i][..],
+                };
+                std::fs::write(d.path().join(f), data).unwrap();
+            }
+            let at = format!("{} cut at {cut}", LOGS[growing]);
+            let mut s = Store::open(cfg(d.path())).unwrap_or_else(|e| panic!("{at}: {e}"));
+            assert!(s.len() == 2 || s.len() == 7, "{at}: {} events", s.len());
+            assert_eq!(s.receipts().last().unwrap().size, s.len(), "{at}");
+            assert!(s.verify().unwrap().is_empty(), "{at}");
+            if s.len() == 7 {
+                whole += 1;
+                continue;
+            }
+            none += 1;
+            // Someone else writes, the server restarts, and then the client tries again
+            s.write(30, batch(6), &[]).unwrap();
+            drop(s);
+            let mut s = Store::open(cfg(d.path())).unwrap();
+            let o = s.write_ext(40, batch(5), &[], key("lost")).unwrap();
+            assert!(!o.replayed, "{at}: answered with someone else's events");
+            assert_eq!((o.events[0].id, s.len()), (8, 13), "{at}");
+            assert!(s.verify().unwrap().is_empty(), "{at}");
+        }
+    }
+    assert!(whole > 100 && none > 100, "{whole} {none}");
+}
+
+/// Only an interrupted write may be taken back. Events of several writes without receipts mean
+/// that `receipts.log` was lost: nothing is deleted then.
+#[test]
+fn lost_receipts_never_delete_events() {
+    for extra_payload in [false, true] {
+        let d = tempfile::tempdir().unwrap();
+        let mut s = Store::open(cfg(d.path())).unwrap();
+        for t in 1..=3 {
+            s.write(t, vec![c("/a", "x", "{}"), c("/a", "x", "{}")], &[])
+                .unwrap();
+        }
+        drop(s);
+        std::fs::write(d.path().join("receipts.log"), b"").unwrap();
+        if extra_payload {
+            let mut body = 6u64.to_be_bytes().to_vec();
+            body.extend([0; 40]);
+            let mut f = OpenOptions::new()
+                .append(true)
+                .open(d.path().join("payloads.log"))
+                .unwrap();
+            f.write_all(&frames::encode(&body)).unwrap();
+        }
+        let events = std::fs::read(d.path().join("events.log")).unwrap();
+        assert_eq!(Store::open(cfg(d.path())).unwrap().len(), 6);
+        assert_eq!(std::fs::read(d.path().join("events.log")).unwrap(), events);
+    }
+}
+
 #[test]
 fn disk_edit_with_valid_crc_is_detected() {
     let d = tempfile::tempdir().unwrap();

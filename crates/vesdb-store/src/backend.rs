@@ -186,10 +186,12 @@ impl Backend for FileBackend {
 
     fn load(&mut self) -> Result<Loaded, StoreError> {
         let mut l = Loaded::default();
+        let mut event_offsets = Vec::new();
         for (i, fr) in load_frames(&mut self.files.events, "events.log")?
             .into_iter()
             .enumerate()
         {
+            event_offsets.push(fr.offset);
             let m: EventMeta = serde_json::from_slice(&fr.body)
                 .map_err(|e| StoreError::Damaged(format!("events.log frame {i}: {e}")))?;
             if m.id != i as u64 {
@@ -209,6 +211,31 @@ impl Backend for FileBackend {
                 l.events.len()
             )));
         }
+        let mut receipts = Vec::new();
+        for fr in load_frames(&mut self.files.receipts, "receipts.log")? {
+            let r: Receipt = serde_json::from_slice(&fr.body)
+                .map_err(|e| StoreError::Damaged(format!("receipts.log: {e}")))?;
+            receipts.push(r);
+        }
+        // A batch's payloads are durable before its first event. So payloads beyond the last
+        // event mean that the server died while it wrote the events of a batch. It was never
+        // acknowledged: take back the events that made it, all or nothing. They share one time;
+        // if they do not, receipts were lost some other way, and no event is touched.
+        let done = receipts
+            .iter()
+            .map(|r| r.size as usize)
+            .filter(|&n| n <= l.events.len())
+            .max()
+            .unwrap_or(0);
+        let part = &l.events[done..];
+        if pframes.len() > l.events.len()
+            && !part.is_empty()
+            && part.iter().all(|e| e.time_ns == part[0].time_ns)
+        {
+            self.files.events.set_len(event_offsets[done])?;
+            self.files.events.sync_all()?;
+            l.events.truncate(done);
+        }
         self.offsets.clear();
         for (i, fr) in pframes.iter().enumerate().take(l.events.len()) {
             let id = u64::from_be_bytes(fr.body[..8].try_into().unwrap());
@@ -227,13 +254,8 @@ impl Backend for FileBackend {
             self.files.payloads.sync_all()?;
         }
         let n = l.events.len() as u64;
-        for fr in load_frames(&mut self.files.receipts, "receipts.log")? {
-            let r: Receipt = serde_json::from_slice(&fr.body)
-                .map_err(|e| StoreError::Damaged(format!("receipts.log: {e}")))?;
-            if r.size <= n {
-                l.receipts.push(r);
-            }
-        }
+        l.receipts = receipts;
+        l.receipts.retain(|r| r.size <= n);
         for fr in load_frames(&mut self.files.checkpoints, "checkpoints.log")? {
             let c: Checkpoint = serde_json::from_slice(&fr.body)
                 .map_err(|e| StoreError::Damaged(format!("checkpoints.log: {e}")))?;
@@ -249,7 +271,12 @@ impl Backend for FileBackend {
             for fr in load_frames(f, "idempotency.log")? {
                 let e: IdemEntry = serde_json::from_slice(&fr.body)
                     .map_err(|e| StoreError::Damaged(format!("idempotency.log: {e}")))?;
-                if e.first + e.count <= n {
+                // The key is stored before the events. If the batch was lost, other events may
+                // have its ids by now: they have another time
+                let kept = e.count > 0
+                    && e.first + e.count <= n
+                    && l.events[e.first as usize].time_ns == e.time_ns;
+                if kept {
                     l.idem.push(e);
                 }
             }
@@ -262,13 +289,7 @@ impl Backend for FileBackend {
         let ev_len0 = self.files.events.metadata()?.len();
         let pay_len0 = self.files.payloads.metadata()?.len();
         let res: std::io::Result<Vec<u64>> = (|| {
-            let mut offs = Vec::with_capacity(b.bodies.len());
-            for body in b.bodies {
-                offs.push(frames::append(&mut self.files.payloads, body)?);
-            }
-            for m in b.events {
-                frames::append(&mut self.files.events, &serde_json::to_vec(m).unwrap())?;
-            }
+            // Each step is durable before the next one starts; `load` relies on this order
             if let Some(r) = b.idem {
                 if self.files.idem.is_none() {
                     let p = self.dir.join("idempotency.log");
@@ -286,7 +307,14 @@ impl Backend for FileBackend {
                 frames::append(f, &serde_json::to_vec(&e).unwrap())?;
                 f.sync_data()?;
             }
+            let mut offs = Vec::with_capacity(b.bodies.len());
+            for body in b.bodies {
+                offs.push(frames::append(&mut self.files.payloads, body)?);
+            }
             self.files.payloads.sync_data()?;
+            for m in b.events {
+                frames::append(&mut self.files.events, &serde_json::to_vec(m).unwrap())?;
+            }
             self.files.events.sync_data()?;
             Ok(offs)
         })();

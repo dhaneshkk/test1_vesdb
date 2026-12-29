@@ -1,5 +1,6 @@
 import Merkle
 import Store
+import Files
 -- Each must list only Lean's standard axioms (no `sorryAx`).
 #print axioms Vesdb.consistency_sound
 #print axioms Vesdb.receipt_binding
@@ -11,3 +12,5 @@ import Store
 #print axioms VesdbStore.idempotent
 #print axioms VesdbStore.redaction_keeps_proofs
 #print axioms VesdbStore.two_writers_take_turns
+#print axioms VesdbFiles.recover_atomic
+#print axioms VesdbFiles.recover_keeps_ack
